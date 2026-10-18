@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Optional `SNI_ROUTER_UPSTREAM_SOURCE_POOL=127.<n>`: bind loopback upstreams to a
+  random source in `127.<n>.0.0/16` so one route is not capped at ~54k
+  concurrent connections by the shared 4-tuple. Off by default.
+
 ## 0.1.0
 
 - Initial standalone release.

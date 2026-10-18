@@ -8,7 +8,7 @@ mod tls;
 use std::{
     collections::HashMap,
     io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     os::fd::AsRawFd,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -625,15 +625,80 @@ async fn proxy_classified_unbounded(
     .await
 }
 
+// Every upstream socket of one route shares the tuple 127.0.0.1 -> route
+// address, which caps a route at ~54k concurrent connections; near the cap the
+// kernel burns CPU searching for a free local port. When
+// SNI_ROUTER_UPSTREAM_SOURCE_POOL=<a.b> is set, loopback upstreams are bound to
+// a random source in <a.b>.0.0/16 instead, so each route gets ~65k tuples per
+// source address. Only enable it on nodes whose NAT rules match by mark, not
+// by source address.
+fn upstream_source_pool() -> Option<[u8; 2]> {
+    static POOL: std::sync::OnceLock<Option<[u8; 2]>> = std::sync::OnceLock::new();
+    *POOL.get_or_init(|| {
+        let raw = std::env::var("SNI_ROUTER_UPSTREAM_SOURCE_POOL").ok()?;
+        let mut parts = raw.trim().split('.').map(|part| part.parse::<u8>());
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(Ok(127)), Some(Ok(second)), None) => Some([127, second]),
+            _ => {
+                eprintln!("ignoring SNI_ROUTER_UPSTREAM_SOURCE_POOL={raw:?}: expected 127.<n>");
+                None
+            }
+        }
+    })
+}
+
+fn random_pool_source(pool: [u8; 2]) -> Ipv4Addr {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos() as u64)
+            .unwrap_or(0),
+    );
+    let value = hasher.finish();
+    // Skip .0 and .255 in the last octet.
+    Ipv4Addr::new(pool[0], pool[1], (value >> 8) as u8, 1 + (value as u8 % 254))
+}
+
+fn bind_address_no_port(socket: &impl AsRawFd) -> io::Result<()> {
+    let enable: libc::c_int = 1;
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_BIND_ADDRESS_NO_PORT,
+            (&enable as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 async fn connect_upstream(target: SocketAddr, mark: Option<u32>) -> io::Result<TcpStream> {
-    if mark.is_none() {
+    let pool = match target {
+        SocketAddr::V4(address) if address.ip().is_loopback() => upstream_source_pool(),
+        _ => None,
+    };
+    if mark.is_none() && pool.is_none() {
         return TcpStream::connect(target).await;
     }
     let socket = match target {
         SocketAddr::V4(_) => TcpSocket::new_v4()?,
         SocketAddr::V6(_) => TcpSocket::new_v6()?,
     };
-    set_socket_mark(&socket, mark.unwrap())?;
+    if let Some(mark) = mark {
+        set_socket_mark(&socket, mark)?;
+    }
+    if let Some(pool) = pool {
+        // The port is picked at connect() against the full 4-tuple.
+        bind_address_no_port(&socket)?;
+        socket.bind(SocketAddr::new(IpAddr::V4(random_pool_source(pool)), 0))?;
+    }
     socket.connect(target).await
 }
 

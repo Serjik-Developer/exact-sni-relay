@@ -658,7 +658,12 @@ fn random_pool_source(pool: [u8; 2]) -> Ipv4Addr {
     );
     let value = hasher.finish();
     // Skip .0 and .255 in the last octet.
-    Ipv4Addr::new(pool[0], pool[1], (value >> 8) as u8, 1 + (value as u8 % 254))
+    Ipv4Addr::new(
+        pool[0],
+        pool[1],
+        (value >> 8) as u8,
+        1 + (value as u8 % 254),
+    )
 }
 
 fn bind_address_no_port(socket: &impl AsRawFd) -> io::Result<()> {

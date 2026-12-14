@@ -20,11 +20,21 @@ target/release/sni-fallback \
 All three sockets must be literal loopback addresses. Use `--check-config` to
 validate the certificate/key pair without binding sockets.
 
-At least one exact `--allowed-sni` hostname is mandatory. Repeat the option
-for certificate aliases. `--allow-subdomains` additionally permits only proper
-DNS-label subdomains (for example `www.example.com`, never
-`notexample.com`). The gate uses rustls' incremental ClientHello parser and
-drops missing or foreign SNI before certificate signing/key exchange.
+Strict SNI filtering is the default. In strict mode, at least one exact
+`--allowed-sni` hostname is mandatory. Repeat the option for certificate
+aliases. `--allow-subdomains` additionally permits only proper DNS-label
+subdomains (for example `www.example.com`, never `notexample.com`). The gate
+uses rustls' incremental ClientHello parser and drops missing or foreign SNI
+before certificate signing/key exchange.
+
+For a bounded migration from a legacy catch-all TLS fallback, pass
+`--compatibility-accept-any-sni` instead of the allowlist options. This explicit
+compatibility mode accepts foreign SNI and ClientHello messages without SNI.
+It conflicts with both `--allowed-sni` and `--allow-subdomains`, so the policy
+cannot be ambiguous. Because every syntactically valid ClientHello reaches TLS
+cryptography in this mode, use it only on a bounded fallback listener with the
+connection and handshake limits enabled. Omitting both the compatibility flag
+and `--allowed-sni` is a configuration error.
 
 The process accepts at most `--max-connections` simultaneous sessions (4096
 by default). Admission is acquired before allocating a connection task.

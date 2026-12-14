@@ -10,7 +10,7 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use clap::Parser;
+use clap::{ArgAction, Parser};
 use prometheus::{Encoder, IntCounter, IntGauge, Registry, TextEncoder};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -33,12 +33,23 @@ struct Args {
     cert: PathBuf,
     #[arg(long)]
     key: PathBuf,
-    /// Allowed TLS SNI hostname. Repeat for certificate aliases.
-    #[arg(long, required = true, value_parser = parse_allowed_sni)]
+    /// Allowed TLS SNI hostname. Repeat for certificate aliases. Required
+    /// unless --compatibility-accept-any-sni is enabled.
+    #[arg(long, value_parser = parse_allowed_sni)]
     allowed_sni: Vec<String>,
     /// Also accept proper subdomains of every --allowed-sni hostname.
     #[arg(long)]
     allow_subdomains: bool,
+    /// Compatibility mode for a legacy catch-all TLS fallback: accept foreign
+    /// and absent SNI instead of rejecting them before certificate signing.
+    /// This deliberately spends TLS crypto on every syntactically valid
+    /// ClientHello and must be enabled only on a bounded fallback listener.
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        conflicts_with_all = ["allowed_sni", "allow_subdomains"]
+    )]
+    compatibility_accept_any_sni: bool,
     #[arg(long, default_value = "127.0.0.1:19091")]
     metrics: SocketAddr,
     #[arg(long, default_value_t = 10)]
@@ -84,19 +95,32 @@ fn parse_allowed_sni(value: &str) -> Result<String, String> {
 struct SniPolicy {
     exact: Box<[String]>,
     allow_subdomains: bool,
+    compatibility_accept_any_sni: bool,
 }
 
 impl SniPolicy {
-    fn new(mut exact: Vec<String>, allow_subdomains: bool) -> Self {
+    fn strict(mut exact: Vec<String>, allow_subdomains: bool) -> Self {
         exact.sort_unstable();
         exact.dedup();
         Self {
             exact: exact.into_boxed_slice(),
             allow_subdomains,
+            compatibility_accept_any_sni: false,
+        }
+    }
+
+    fn compatibility_accept_any_sni() -> Self {
+        Self {
+            exact: Box::new([]),
+            allow_subdomains: false,
+            compatibility_accept_any_sni: true,
         }
     }
 
     fn allows(&self, candidate: Option<&str>) -> bool {
+        if self.compatibility_accept_any_sni {
+            return true;
+        }
         let Some(candidate) = candidate else {
             return false;
         };
@@ -107,6 +131,27 @@ impl SniPolicy {
                     && candidate.as_bytes()[candidate.len() - allowed.len() - 1] == b'.'
                     && candidate[candidate.len() - allowed.len()..].eq_ignore_ascii_case(allowed))
         })
+    }
+}
+
+fn validate_args(args: &Args) -> io::Result<()> {
+    if args.compatibility_accept_any_sni {
+        return Ok(());
+    }
+    if args.allowed_sni.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "at least one --allowed-sni is required unless --compatibility-accept-any-sni is enabled",
+        ));
+    }
+    Ok(())
+}
+
+fn sni_policy(args: &Args) -> SniPolicy {
+    if args.compatibility_accept_any_sni {
+        SniPolicy::compatibility_accept_any_sni()
+    } else {
+        SniPolicy::strict(args.allowed_sni.clone(), args.allow_subdomains)
     }
 }
 
@@ -485,7 +530,7 @@ async fn run(args: Args, initial: rustls::ServerConfig) -> io::Result<()> {
     let admission = Arc::new(Semaphore::new(args.max_connections));
     let proxy_settings = Arc::new(ProxySettings {
         backend: args.backend,
-        sni_policy: SniPolicy::new(args.allowed_sni, args.allow_subdomains),
+        sni_policy: sni_policy(&args),
         tls_config: ArcSwap::from_pointee(initial),
         handshake_deadline: Duration::from_millis(args.handshake_timeout_ms),
         backend_connect_deadline: Duration::from_millis(args.backend_connect_timeout_ms),
@@ -555,6 +600,7 @@ async fn run(args: Args, initial: rustls::ServerConfig) -> io::Result<()> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    validate_args(&args)?;
     ensure_loopback("listen", args.listen)?;
     ensure_loopback("backend", args.backend)?;
     ensure_loopback("metrics", args.metrics)?;
@@ -690,30 +736,30 @@ mod tests {
         failure
     }
 
-    async fn full_handshake(version: &'static rustls::SupportedProtocolVersion) {
+    async fn full_handshake(
+        version: &'static rustls::SupportedProtocolVersion,
+        server_name: &str,
+        enable_sni: bool,
+        policy: SniPolicy,
+    ) {
         let directory = tempdir().unwrap();
         let cert = directory.path().join("cert.pem");
         let key = directory.path().join("key.pem");
         write_certificate(&cert, &key, "allowed.test");
         let server_config = ArcSwap::from_pointee(load_tls_config(&cert, &key).unwrap());
-        let client_config = rustls::ClientConfig::builder_with_protocol_versions(&[version])
+        let mut client_config = rustls::ClientConfig::builder_with_protocol_versions(&[version])
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptAnyCertificate))
             .with_no_client_auth();
+        client_config.enable_sni = enable_sni;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            accept_allowed_tls(
-                stream,
-                &server_config,
-                &SniPolicy::new(vec!["allowed.test".to_string()], false),
-                Duration::from_secs(2),
-            )
-            .await
+            accept_allowed_tls(stream, &server_config, &policy, Duration::from_secs(2)).await
         });
         let stream = TcpStream::connect(address).await.unwrap();
-        let server_name = rustls::pki_types::ServerName::try_from("allowed.test").unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from(server_name.to_string()).unwrap();
         let client_result = tokio_rustls::TlsConnector::from(Arc::new(client_config))
             .connect(server_name, stream)
             .await;
@@ -775,7 +821,7 @@ mod tests {
         for invalid in ["", ".", "a..b", "-bad.test", "bad-.test", "bad_name"] {
             assert!(parse_allowed_sni(invalid).is_err(), "accepted {invalid:?}");
         }
-        let policy = SniPolicy::new(vec!["example.com".to_string()], false);
+        let policy = SniPolicy::strict(vec!["example.com".to_string()], false);
         assert!(policy.allows(Some("EXAMPLE.COM")));
         assert!(!policy.allows(Some("www.example.com")));
         assert!(!policy.allows(Some("notexample.com")));
@@ -784,7 +830,7 @@ mod tests {
 
     #[test]
     fn subdomain_policy_requires_a_dns_label_boundary() {
-        let policy = SniPolicy::new(vec!["example.com".to_string()], true);
+        let policy = SniPolicy::strict(vec!["example.com".to_string()], true);
         assert!(policy.allows(Some("example.com")));
         assert!(policy.allows(Some("a.example.com")));
         assert!(policy.allows(Some("A.B.Example.Com")));
@@ -792,12 +838,93 @@ mod tests {
         assert!(!policy.allows(Some("example.com.attacker.test")));
     }
 
+    #[test]
+    fn compatibility_policy_accepts_foreign_and_missing_sni() {
+        let policy = SniPolicy::compatibility_accept_any_sni();
+        assert!(policy.allows(Some("example.com")));
+        assert!(policy.allows(Some("foreign.invalid")));
+        assert!(policy.allows(None));
+    }
+
+    #[test]
+    fn cli_keeps_strict_mode_explicit_and_compatibility_mode_unambiguous() {
+        let strict = Args::try_parse_from([
+            "sni-fallback",
+            "--listen",
+            "127.0.0.1:14443",
+            "--backend",
+            "127.0.0.1:80",
+            "--cert",
+            "cert.pem",
+            "--key",
+            "key.pem",
+            "--allowed-sni",
+            "example.com",
+        ])
+        .unwrap();
+        assert!(!strict.compatibility_accept_any_sni);
+        assert!(validate_args(&strict).is_ok());
+
+        let compatibility = Args::try_parse_from([
+            "sni-fallback",
+            "--listen",
+            "127.0.0.1:14443",
+            "--backend",
+            "127.0.0.1:80",
+            "--cert",
+            "cert.pem",
+            "--key",
+            "key.pem",
+            "--compatibility-accept-any-sni",
+        ])
+        .unwrap();
+        assert!(compatibility.compatibility_accept_any_sni);
+        assert!(validate_args(&compatibility).is_ok());
+
+        let missing_policy = Args::try_parse_from([
+            "sni-fallback",
+            "--listen",
+            "127.0.0.1:14443",
+            "--backend",
+            "127.0.0.1:80",
+            "--cert",
+            "cert.pem",
+            "--key",
+            "key.pem",
+        ])
+        .unwrap();
+        assert!(validate_args(&missing_policy).is_err());
+
+        for incompatible in [
+            ["--compatibility-accept-any-sni", "--allowed-sni"],
+            ["--compatibility-accept-any-sni", "--allow-subdomains"],
+        ] {
+            let mut arguments = vec![
+                "sni-fallback",
+                "--listen",
+                "127.0.0.1:14443",
+                "--backend",
+                "127.0.0.1:80",
+                "--cert",
+                "cert.pem",
+                "--key",
+                "key.pem",
+                incompatible[0],
+                incompatible[1],
+            ];
+            if incompatible[1] == "--allowed-sni" {
+                arguments.push("example.com");
+            }
+            assert!(Args::try_parse_from(arguments).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn fragmented_allowed_client_hello_reaches_crypto_stage() {
         let failure = handshake_outcome(
             client_hello("allowed.test", true),
             1,
-            SniPolicy::new(vec!["allowed.test".to_string()], false),
+            SniPolicy::strict(vec!["allowed.test".to_string()], false),
             Duration::from_secs(2),
         )
         .await;
@@ -806,8 +933,28 @@ mod tests {
 
     #[tokio::test]
     async fn allowed_sni_completes_tls12_and_tls13() {
-        full_handshake(&rustls::version::TLS12).await;
-        full_handshake(&rustls::version::TLS13).await;
+        for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            full_handshake(
+                version,
+                "allowed.test",
+                true,
+                SniPolicy::strict(vec!["allowed.test".to_string()], false),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn compatibility_mode_completes_foreign_and_no_sni_handshakes() {
+        for (server_name, enable_sni) in [("foreign.test", true), ("allowed.test", false)] {
+            full_handshake(
+                &rustls::version::TLS13,
+                server_name,
+                enable_sni,
+                SniPolicy::compatibility_accept_any_sni(),
+            )
+            .await;
+        }
     }
 
     #[tokio::test]
@@ -819,7 +966,7 @@ mod tests {
             let failure = handshake_outcome(
                 hello,
                 usize::MAX,
-                SniPolicy::new(vec!["allowed.test".to_string()], false),
+                SniPolicy::strict(vec!["allowed.test".to_string()], false),
                 Duration::from_secs(2),
             )
             .await;
@@ -828,11 +975,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compatibility_foreign_and_missing_sni_reach_crypto_stage() {
+        for hello in [
+            client_hello("foreign.test", true),
+            client_hello("allowed.test", false),
+        ] {
+            let failure = handshake_outcome(
+                hello,
+                usize::MAX,
+                SniPolicy::compatibility_accept_any_sni(),
+                Duration::from_secs(2),
+            )
+            .await;
+            assert_eq!(failure, HandshakeFailure::Protocol);
+        }
+    }
+
+    #[tokio::test]
     async fn malformed_tls_is_a_protocol_error() {
         let failure = handshake_outcome(
             b"definitely not a TLS ClientHello".to_vec(),
             usize::MAX,
-            SniPolicy::new(vec!["allowed.test".to_string()], false),
+            SniPolicy::strict(vec!["allowed.test".to_string()], false),
             Duration::from_secs(2),
         )
         .await;
@@ -855,7 +1019,7 @@ mod tests {
         let failure = accept_allowed_tls(
             server,
             &config,
-            &SniPolicy::new(vec!["allowed.test".to_string()], false),
+            &SniPolicy::strict(vec!["allowed.test".to_string()], false),
             Duration::from_millis(20),
         )
         .await

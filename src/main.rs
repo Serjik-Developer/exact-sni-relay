@@ -308,6 +308,7 @@ enum ClassifiedTarget {
     Routed {
         target: SocketAddr,
         socket_marks: Option<config::SocketMarks>,
+        proxy_protocol: bool,
         route_label: String,
     },
     Fallback {
@@ -326,6 +327,7 @@ struct ConnectDiagnostics<'a> {
 struct ProxyUpstream<'a> {
     address: SocketAddr,
     socket_marks: Option<config::SocketMarks>,
+    proxy_protocol: bool,
     diagnostics: ConnectDiagnostics<'a>,
 }
 
@@ -345,6 +347,7 @@ async fn handle_connection_admitted(
         ClassifiedTarget::Routed {
             target,
             socket_marks,
+            proxy_protocol,
             route_label,
         } => {
             let _source_permit = match admission.routed_sources.try_acquire(source) {
@@ -377,6 +380,7 @@ async fn handle_connection_admitted(
                 ProxyUpstream {
                     address: target,
                     socket_marks,
+                    proxy_protocol,
                     diagnostics: ConnectDiagnostics {
                         class: UpstreamClass::Routed,
                         route_label: &route_label,
@@ -413,6 +417,7 @@ async fn handle_connection_admitted(
                 ProxyUpstream {
                     address: target,
                     socket_marks: None,
+                    proxy_protocol: false,
                     diagnostics: ConnectDiagnostics {
                         class: UpstreamClass::Fallback,
                         route_label,
@@ -530,6 +535,7 @@ fn classify_target(
                 ClassifiedTarget::Routed {
                     target: target.upstream(),
                     socket_marks: target.socket_marks(),
+                    proxy_protocol: target.proxy_protocol(),
                     route_label: sni,
                 }
             }
@@ -579,6 +585,7 @@ async fn proxy_classified_unbounded(
     metrics: &Metrics,
 ) -> io::Result<()> {
     let diagnostics = upstream.diagnostics;
+    let send_proxy_header = upstream.proxy_protocol;
     if let Some(marks) = upstream.socket_marks {
         set_socket_mark(client, marks.download)?;
     }
@@ -613,7 +620,15 @@ async fn proxy_classified_unbounded(
         .then(|| GaugeGuard::new(metrics.active_routed_established.clone()));
     upstream.set_nodelay(true)?;
     let classified_bytes = buffered.len() as u64;
-    upstream.write_all(&buffered).await?;
+    if send_proxy_header {
+        // One write: PROXY v2 header (the real client and the address it
+        // reached) immediately followed by the buffered ClientHello.
+        let mut first = proxy_v2_header(client.peer_addr()?, client.local_addr()?);
+        first.extend_from_slice(&buffered);
+        upstream.write_all(&first).await?;
+    } else {
+        upstream.write_all(&buffered).await?;
+    }
     metrics.bytes_client_to_upstream.inc_by(classified_bytes);
     // `buffered` can reserve the configured maximum ClientHello size. Its
     // contents have been delivered and are no longer needed during the
@@ -688,6 +703,40 @@ fn bind_address_no_port(socket: &impl AsRawFd) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// PROXY protocol v2 header (PROXY command, TCP) for `source` -> `destination`.
+/// IPv4-mapped IPv6 addresses are sent as IPv4; mixed families as IPv6.
+fn proxy_v2_header(source: SocketAddr, destination: SocketAddr) -> Vec<u8> {
+    const SIGNATURE: [u8; 12] = [
+        0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
+    ];
+    let mut header = SIGNATURE.to_vec();
+    header.push(0x21); // version 2, PROXY
+    match (
+        canonical_source_ip(source.ip()),
+        canonical_source_ip(destination.ip()),
+    ) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            header.push(0x11); // TCP over IPv4
+            header.extend(12u16.to_be_bytes());
+            header.extend(src.octets());
+            header.extend(dst.octets());
+        }
+        (src, dst) => {
+            let v6 = |ip: IpAddr| match ip {
+                IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+                IpAddr::V6(ip) => ip,
+            };
+            header.push(0x21); // TCP over IPv6
+            header.extend(36u16.to_be_bytes());
+            header.extend(v6(src).octets());
+            header.extend(v6(dst).octets());
+        }
+    }
+    header.extend(source.port().to_be_bytes());
+    header.extend(destination.port().to_be_bytes());
+    header
 }
 
 async fn connect_upstream(target: SocketAddr, mark: Option<u32>) -> io::Result<TcpStream> {
@@ -906,6 +955,96 @@ mod tests {
             .unwrap()
             .is_ok());
         assert_eq!(metrics.routed.get(), 1);
+    }
+
+    #[test]
+    fn proxy_v2_header_ipv4_and_mapped() {
+        let src = SocketAddr::from(([203, 0, 113, 7], 51234));
+        let dst = SocketAddr::from(([198, 51, 100, 1], 443));
+        let h = proxy_v2_header(src, dst);
+        assert_eq!(
+            &h[..12],
+            &[0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A]
+        );
+        assert_eq!(&h[12..16], &[0x21, 0x11, 0, 12]);
+        assert_eq!(&h[16..20], &[203, 0, 113, 7]);
+        assert_eq!(&h[20..24], &[198, 51, 100, 1]);
+        assert_eq!(&h[24..28], &[0xC8, 0x22, 0x01, 0xBB]);
+        assert_eq!(h.len(), 28);
+        // IPv4-mapped IPv6 source is sent as plain IPv4
+        let mapped = SocketAddr::new(
+            IpAddr::V6(Ipv4Addr::new(203, 0, 113, 7).to_ipv6_mapped()),
+            51234,
+        );
+        assert_eq!(proxy_v2_header(mapped, dst), h);
+        // real IPv6 -> 36-byte address block
+        let v6 = SocketAddr::from(([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1], 40000));
+        let h6 = proxy_v2_header(v6, dst);
+        assert_eq!(&h6[12..16], &[0x21, 0x21, 0, 36]);
+        assert_eq!(h6.len(), 16 + 36);
+    }
+
+    #[test]
+    fn route_proxy_protocol_flag_parses_and_defaults_off() {
+        let old: config::Route = serde_json::from_str(
+            r#"{"upstream":"127.0.0.1:5000","socket_marks":{"upload":2,"download":3}}"#,
+        )
+        .unwrap();
+        assert!(!old.proxy_protocol());
+        let on: config::Route = serde_json::from_str(
+            r#"{"upstream":"127.0.0.1:5000","socket_marks":{"upload":2,"download":3},"proxy_protocol":true}"#,
+        )
+        .unwrap();
+        assert!(on.proxy_protocol());
+        let plain: config::Route = serde_json::from_str(r#""127.0.0.1:5000""#).unwrap();
+        assert!(!plain.proxy_protocol());
+    }
+
+    #[tokio::test]
+    async fn proxy_protocol_route_prepends_header_with_client_address() {
+        let (backend, backend_address) = echo_listener().await;
+        let received = tokio::spawn(async move {
+            let (mut stream, _) = backend.accept().await.unwrap();
+            let mut data = vec![0u8; 28 + tls_hello("example.test").len()];
+            stream.read_exact(&mut data).await.unwrap();
+            data
+        });
+        let (fallback, fallback_address) = echo_listener().await;
+        let _fallback_task = tokio::spawn(async move { fallback.accept().await });
+        let metrics = Metrics::new().unwrap();
+        let (client_side, router_side) = connected_pair().await;
+        let client_address = client_side.local_addr().unwrap();
+        let router_address = router_side.local_addr().unwrap();
+        let mut cfg = config(backend_address, fallback_address);
+        cfg.routes.insert(
+            "example.test".to_string(),
+            config::Route::Marked {
+                upstream: backend_address,
+                socket_marks: config::SocketMarks {
+                    upload: 0,
+                    download: 0,
+                },
+                proxy_protocol: true,
+            },
+        );
+        let config = Arc::new(cfg);
+        let _router = tokio::spawn(async move {
+            let _ = handle_connection(router_side, config, &metrics).await;
+        });
+        let mut client = client_side;
+        let hello = tls_hello("example.test");
+        client.write_all(&hello).await.unwrap();
+        let data = received.await.unwrap();
+        assert_eq!(
+            data[..28],
+            proxy_v2_header(client_address, router_address)[..]
+        );
+        assert_eq!(&data[16..20], &[127, 0, 0, 1]);
+        assert_eq!(
+            u16::from_be_bytes([data[24], data[25]]),
+            client_address.port()
+        );
+        assert_eq!(&data[28..], &hello[..]);
     }
 
     #[tokio::test]

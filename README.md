@@ -164,6 +164,19 @@ firewall rules. The flag does not permit a privileged direct `:443` bind. Keep
 `:18443` blocked from direct external access so it is reachable only through
 the intended redirect path.
 
+### PROXY protocol v2
+
+A route with socket marks can set `"proxy_protocol": true` next to
+`"socket_marks"`. The router then sends a binary PROXY v2 TCP header
+with the client address and original listener address immediately before
+the unmodified TLS ClientHello. Plain string routes, fallback connections
+and routes omitting the flag keep their existing wire format.
+
+Enable this only when the upstream expects PROXY v2. Restrict its listener
+to trusted senders because the header carries client identity. The relay
+does not authenticate incoming PROXY headers. Byte counters exclude the
+generated header.
+
 ### Socket marks
 
 Marked routes set one mark on the accepted/client leg and another on the

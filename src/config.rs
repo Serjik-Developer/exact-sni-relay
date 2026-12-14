@@ -82,6 +82,11 @@ pub enum Route {
     Marked {
         upstream: SocketAddr,
         socket_marks: SocketMarks,
+        /// Send a PROXY protocol v2 header (real client address) to the upstream
+        /// before the ClientHello. The customer's backend must expect it
+        /// (Xray: `acceptProxyProtocol`). Off unless set.
+        #[serde(default)]
+        proxy_protocol: bool,
     },
 }
 
@@ -97,6 +102,16 @@ impl Route {
         match self {
             Self::Plain(upstream) | Self::Marked { upstream, .. } => *upstream,
         }
+    }
+
+    pub fn proxy_protocol(&self) -> bool {
+        matches!(
+            self,
+            Self::Marked {
+                proxy_protocol: true,
+                ..
+            }
+        )
     }
 
     pub fn socket_marks(&self) -> Option<SocketMarks> {

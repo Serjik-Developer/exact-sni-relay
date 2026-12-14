@@ -43,6 +43,7 @@ pub struct Metrics {
     pub active_fallback: IntGauge,
     pub rejected_pre_parse: IntCounter,
     pub rejected_routed: IntCounter,
+    pub rejected_routed_global: IntCounter,
     pub rejected_routed_source: IntCounter,
     pub rejected_fallback: IntCounter,
     pub routed: IntCounter,
@@ -96,7 +97,11 @@ impl Metrics {
             )?,
             rejected_routed: IntCounter::new(
                 "sni_router_admission_rejected_routed_total",
-                "Exact-SNI connections rejected because routed admission was full",
+                "Exact-SNI connections rejected by any routed admission limit",
+            )?,
+            rejected_routed_global: IntCounter::new(
+                "sni_router_admission_rejected_routed_global_total",
+                "Exact-SNI connections rejected because the global routed pool was full",
             )?,
             rejected_routed_source: IntCounter::new(
                 "sni_router_admission_rejected_routed_source_total",
@@ -199,6 +204,9 @@ impl Metrics {
         metrics
             .registry
             .register(Box::new(metrics.rejected_routed.clone()))?;
+        metrics
+            .registry
+            .register(Box::new(metrics.rejected_routed_global.clone()))?;
         metrics
             .registry
             .register(Box::new(metrics.rejected_routed_source.clone()))?;
@@ -383,6 +391,19 @@ mod tests {
         assert!(encoded.contains(
             "sni_router_connect_errors_by_route_total{class=\"fallback\",route=\"unknown_sni\"} 1"
         ));
+    }
+
+    #[test]
+    fn global_routed_rejections_have_a_first_class_metric() {
+        let metrics = Metrics::new().unwrap();
+        metrics.rejected_routed.inc();
+        metrics.rejected_routed_global.inc();
+
+        assert_eq!(metrics.rejected_routed.get(), 1);
+        assert_eq!(metrics.rejected_routed_global.get(), 1);
+        assert_eq!(metrics.rejected_routed_source.get(), 0);
+        let encoded = String::from_utf8(metrics.encode().unwrap()).unwrap();
+        assert!(encoded.contains("sni_router_admission_rejected_routed_global_total 1"));
     }
 
     #[test]

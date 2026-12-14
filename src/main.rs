@@ -362,6 +362,7 @@ async fn handle_connection_admitted(
                 Ok(permit) => permit,
                 Err(_) => {
                     metrics.rejected_routed.inc();
+                    metrics.rejected_routed_global.inc();
                     return Err(io::Error::new(
                         io::ErrorKind::WouldBlock,
                         "routed admission limit reached",
@@ -371,7 +372,6 @@ async fn handle_connection_admitted(
             drop(pre_parse_permit);
             pre_parse_gauge.release();
             let _routed_gauge = GaugeGuard::new(metrics.active_routed.clone());
-            let _established_gauge = GaugeGuard::new(metrics.active_routed_established.clone());
             let result = proxy_classified(
                 &mut client,
                 ProxyUpstream {
@@ -605,6 +605,12 @@ async fn proxy_classified_unbounded(
         }
     };
     metrics.record_connect_success(diagnostics.class);
+    // `active_routed` owns both the bounded connect attempt and relay, while
+    // `active_routed_established` starts only after the upstream connect has
+    // actually succeeded. This keeps saturation diagnosis from classifying
+    // in-flight/failed connects as established tunnels.
+    let _established_gauge = (diagnostics.class == UpstreamClass::Routed)
+        .then(|| GaugeGuard::new(metrics.active_routed_established.clone()));
     upstream.set_nodelay(true)?;
     let classified_bytes = buffered.len() as u64;
     upstream.write_all(&buffered).await?;
@@ -1111,6 +1117,89 @@ mod tests {
         let _ = first.await;
         fallback_task.abort();
         let _ = fallback_task.await;
+    }
+
+    #[tokio::test]
+    async fn global_and_source_routed_rejections_are_reported_separately() {
+        let (backend, backend_address) = echo_listener().await;
+        let backend_task = tokio::spawn(async move {
+            let (mut stream, _) = backend.accept().await.unwrap();
+            let mut hello = [0u8; 4096];
+            let _ = stream.read(&mut hello).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let fallback = tagged_backend(b"fallback").await;
+        let mut selected = config(backend_address, fallback);
+        selected.admission = Admission {
+            pre_parse_max_connections: 2,
+            routed_max_connections: 1,
+            routed_max_connections_per_source: 2,
+            fallback_max_connections: 1,
+        };
+        let config = Arc::new(selected);
+        let admission = Arc::new(AdmissionControl::new(config.admission, 4).unwrap());
+        let metrics = Metrics::new().unwrap();
+
+        let (mut first_client, first_router) = connected_pair().await;
+        let first_permit = Arc::clone(&admission.pre_parse)
+            .try_acquire_owned()
+            .unwrap();
+        metrics.active_pre_parse.inc();
+        let first_metrics = metrics.clone();
+        let first_config = Arc::clone(&config);
+        let first_admission = Arc::clone(&admission);
+        let first = tokio::spawn(async move {
+            handle_connection_admitted(
+                first_router,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                first_config,
+                &first_metrics,
+                &first_admission,
+                first_permit,
+            )
+            .await
+        });
+        first_client
+            .write_all(&tls_hello("example.test"))
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if metrics.active_routed_established.get() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(metrics.active_routed.get(), 1);
+        assert_eq!(metrics.active_routed_established.get(), 1);
+
+        let (mut rejected_client, rejected_router) = connected_pair().await;
+        let rejected_permit = Arc::clone(&admission.pre_parse)
+            .try_acquire_owned()
+            .unwrap();
+        metrics.active_pre_parse.inc();
+        rejected_client
+            .write_all(&tls_hello("example.test"))
+            .await
+            .unwrap();
+        let error = handle_connection_admitted(
+            rejected_router,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Arc::clone(&config),
+            &metrics,
+            &admission,
+            rejected_permit,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(metrics.rejected_routed.get(), 1);
+        assert_eq!(metrics.rejected_routed_global.get(), 1);
+        assert_eq!(metrics.rejected_routed_source.get(), 0);
+
+        first.abort();
+        let _ = first.await;
+        backend_task.abort();
+        let _ = backend_task.await;
     }
 
     #[tokio::test]

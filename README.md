@@ -187,6 +187,20 @@ not look like customer-route failures. Per-route connect-error labels retain a
 maximum of 256 distinct values and collapse later routes into `__overflow__`.
 Byte metrics are operational telemetry, not durable billing counters.
 
+`sni_router_connections_active` is the total number of accepted tasks that
+have not finished; it is not a connection-rate counter. Exact-SNI sessions are
+intentionally lifetime-unbounded, so this gauge can remain high while clients
+keep healthy tunnels open. Use the phase gauges (`active_pre_parse`,
+`active_routed`, and `active_fallback`) to identify which admission scope owns
+them. `active_routed` includes bounded upstream-connect attempts, whereas
+`active_routed_established` begins only after the upstream TCP connect succeeds.
+`sni_router_admission_rejected_routed_total` remains the backward-
+compatible aggregate of source and global routed denials. New monitoring
+should read `sni_router_admission_rejected_routed_global_total` directly and
+use `sni_router_admission_rejected_routed_source_total` for source-cap pressure;
+it should not infer global saturation by subtracting independently scraped
+counters.
+
 Expected connection failures are counted instead of logged once per socket,
 which prevents attacker-controlled journald growth.
 

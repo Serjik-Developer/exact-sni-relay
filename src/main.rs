@@ -1003,17 +1003,10 @@ mod tests {
     #[tokio::test]
     async fn proxy_protocol_route_prepends_header_with_client_address() {
         let (backend, backend_address) = echo_listener().await;
-        let received = tokio::spawn(async move {
-            let (mut stream, _) = backend.accept().await.unwrap();
-            let mut data = vec![0u8; 28 + tls_hello("example.test").len()];
-            stream.read_exact(&mut data).await.unwrap();
-            data
-        });
-        let (fallback, fallback_address) = echo_listener().await;
-        let _fallback_task = tokio::spawn(async move { fallback.accept().await });
+        let (_fallback, fallback_address) = echo_listener().await;
         let metrics = Metrics::new().unwrap();
-        let (client_side, router_side) = connected_pair().await;
-        let client_address = client_side.local_addr().unwrap();
+        let (mut client, mut router_side) = connected_pair().await;
+        let client_address = client.local_addr().unwrap();
         let router_address = router_side.local_addr().unwrap();
         let mut cfg = config(backend_address, fallback_address);
         cfg.routes.insert(
@@ -1021,20 +1014,54 @@ mod tests {
             config::Route::Marked {
                 upstream: backend_address,
                 socket_marks: config::SocketMarks {
-                    upload: 0,
-                    download: 0,
+                    upload: 2,
+                    download: 3,
                 },
                 proxy_protocol: true,
             },
         );
-        let config = Arc::new(cfg);
-        let _router = tokio::spawn(async move {
-            let _ = handle_connection(router_side, config, &metrics).await;
-        });
-        let mut client = client_side;
         let hello = tls_hello("example.test");
         client.write_all(&hello).await.unwrap();
-        let data = received.await.unwrap();
+        let (classification, buffered) =
+            classify_client(&router_side, &cfg, &metrics).await.unwrap();
+        let ClassifiedTarget::Routed {
+            target,
+            socket_marks: Some(marks),
+            proxy_protocol,
+            route_label,
+        } = classify_target(classification, &cfg, &metrics)
+        else {
+            panic!("expected a marked route");
+        };
+        assert_eq!((marks.upload, marks.download), (2, 3));
+        assert!(proxy_protocol);
+        // SO_MARK needs a network capability. Check the selected marks above,
+        // then test the actual wire bytes over ordinary loopback sockets.
+        let upstream = ProxyUpstream {
+            address: target,
+            socket_marks: None,
+            proxy_protocol,
+            diagnostics: ConnectDiagnostics {
+                class: UpstreamClass::Routed,
+                route_label: &route_label,
+            },
+        };
+        let proxy = proxy_classified(&mut router_side, upstream, buffered, &cfg, &metrics, None);
+        let receive = async {
+            let (mut stream, _) = backend.accept().await.unwrap();
+            let mut data = vec![0u8; 28 + hello.len()];
+            stream.read_exact(&mut data).await.unwrap();
+            data
+        };
+        let data = timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                data = receive => data,
+                result = proxy => panic!("relay ended before the header arrived: {result:?}"),
+            }
+        })
+        .await
+        .expect("timed out waiting for the PROXY v2 header");
+        assert_eq!(metrics.bytes_client_to_upstream.get(), hello.len() as u64);
         assert_eq!(
             data[..28],
             proxy_v2_header(client_address, router_address)[..]
